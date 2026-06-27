@@ -1,0 +1,187 @@
+import argparse
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+SUBREDDIT_NAME = "qullamaggie"
+DEFAULT_MIN_SCORE = 50
+
+KEYWORDS = [
+    # Strategy / Setup
+    "episodic pivot",
+    "EP",
+    "parabolic",
+    "breakout",
+    "momentum",
+    "stage 2",
+    "supernovae",
+    "setup",
+    "high tight flag",
+    # Trade Review
+    "trade review",
+    "recap",
+    "case study",
+    "trade log",
+    "what I learned",
+    "lessons",
+]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def init_db(db_path: Path) -> sqlite3.Connection:
+    if str(db_path) != ":memory:":
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS posts (
+            post_id          TEXT PRIMARY KEY,
+            title            TEXT,
+            selftext         TEXT,
+            url              TEXT,
+            permalink        TEXT,
+            score            INTEGER,
+            author           TEXT,
+            flair            TEXT,
+            comment_count    INTEGER,
+            created_at       TEXT,
+            matched_keywords TEXT NOT NULL DEFAULT '[]',
+            first_seen_at    TEXT NOT NULL,
+            fetched_at       TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS comments (
+            comment_id  TEXT PRIMARY KEY,
+            post_id     TEXT NOT NULL,
+            parent_id   TEXT,
+            author      TEXT,
+            body        TEXT,
+            score       INTEGER,
+            depth       INTEGER NOT NULL DEFAULT 0,
+            created_at  TEXT,
+            fetched_at  TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS crawl_runs (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at          TEXT NOT NULL,
+            finished_at         TEXT,
+            posts_found         INTEGER NOT NULL DEFAULT 0,
+            comments_fetched    INTEGER NOT NULL DEFAULT 0,
+            inserted_or_updated INTEGER NOT NULL DEFAULT 0,
+            status              TEXT NOT NULL,
+            message             TEXT
+        );
+    """)
+    conn.commit()
+    return conn
+
+
+def upsert_post(conn: sqlite3.Connection, post: dict[str, Any]) -> bool:
+    existing = conn.execute(
+        "SELECT first_seen_at FROM posts WHERE post_id = ?", (post["post_id"],)
+    ).fetchone()
+    first_seen_at = existing[0] if existing else (post.get("first_seen_at") or now_iso())
+
+    conn.execute(
+        """
+        INSERT INTO posts (
+            post_id, title, selftext, url, permalink, score, author, flair,
+            comment_count, created_at, matched_keywords, first_seen_at, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(post_id) DO UPDATE SET
+            title            = excluded.title,
+            selftext         = excluded.selftext,
+            url              = excluded.url,
+            permalink        = excluded.permalink,
+            score            = excluded.score,
+            author           = excluded.author,
+            flair            = excluded.flair,
+            comment_count    = excluded.comment_count,
+            created_at       = excluded.created_at,
+            matched_keywords = excluded.matched_keywords,
+            fetched_at       = excluded.fetched_at
+        """,
+        (
+            post["post_id"],
+            post.get("title", ""),
+            post.get("selftext", ""),
+            post.get("url", ""),
+            post.get("permalink", ""),
+            post.get("score"),
+            post.get("author", ""),
+            post.get("flair", ""),
+            post.get("comment_count"),
+            post.get("created_at", ""),
+            post.get("matched_keywords", "[]"),
+            first_seen_at,
+            post.get("fetched_at") or now_iso(),
+        ),
+    )
+    return existing is None
+
+
+def upsert_comment(conn: sqlite3.Connection, comment: dict[str, Any]) -> bool:
+    existing = conn.execute(
+        "SELECT comment_id FROM comments WHERE comment_id = ?", (comment["comment_id"],)
+    ).fetchone()
+    conn.execute(
+        """
+        INSERT INTO comments (
+            comment_id, post_id, parent_id, author, body, score, depth, created_at, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(comment_id) DO UPDATE SET
+            score      = excluded.score,
+            body       = excluded.body,
+            fetched_at = excluded.fetched_at
+        """,
+        (
+            comment["comment_id"],
+            comment["post_id"],
+            comment.get("parent_id", ""),
+            comment.get("author", ""),
+            comment.get("body", ""),
+            comment.get("score"),
+            comment.get("depth", 0),
+            comment.get("created_at", ""),
+            comment.get("fetched_at") or now_iso(),
+        ),
+    )
+    return existing is None
+
+
+def create_run(conn: sqlite3.Connection) -> int:
+    cur = conn.execute(
+        "INSERT INTO crawl_runs (started_at, status) VALUES (?, ?)",
+        (now_iso(), "running"),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def finish_run(
+    conn: sqlite3.Connection,
+    run_id: int,
+    *,
+    status: str,
+    posts_found: int,
+    comments_fetched: int,
+    inserted_or_updated: int,
+    message: str = "",
+) -> None:
+    conn.execute(
+        """
+        UPDATE crawl_runs
+        SET finished_at = ?, status = ?, posts_found = ?,
+            comments_fetched = ?, inserted_or_updated = ?, message = ?
+        WHERE id = ?
+        """,
+        (now_iso(), status, posts_found, comments_fetched, inserted_or_updated, message, run_id),
+    )
+    conn.commit()
