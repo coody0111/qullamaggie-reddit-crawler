@@ -1,6 +1,7 @@
 import argparse
 import json
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -278,3 +279,95 @@ def fetch_and_store_comments(
         count += 1
     conn.commit()
     return count
+
+
+def run(args: argparse.Namespace) -> int:
+    db_path = Path(args.db).resolve()
+    conn = init_db(db_path)
+    run_id = create_run(conn)
+    posts_found = 0
+    comments_fetched = 0
+    changed = 0
+
+    try:
+        reddit = build_reddit_client()
+        print(f"[search] subreddit=r/{SUBREDDIT_NAME} min_score={args.min_score}", flush=True)
+        posts = search_subreddit(reddit, min_score=args.min_score)
+        posts_found = len(posts)
+        print(f"[found] {posts_found} qualifying posts", flush=True)
+
+        for index, post in enumerate(posts, start=1):
+            if upsert_post(conn, post):
+                changed += 1
+            conn.commit()
+
+            if args.skip_comments:
+                print(f"[post] {index}/{posts_found} {post['post_id']} (comments skipped)", flush=True)
+                continue
+
+            already_has_comments = conn.execute(
+                "SELECT COUNT(*) FROM comments WHERE post_id = ?", (post["post_id"],)
+            ).fetchone()[0]
+            if already_has_comments and not args.force:
+                print(f"[skip] {index}/{posts_found} {post['post_id']} already has comments", flush=True)
+                continue
+
+            print(f"[comments] {index}/{posts_found} {post['post_id']}", flush=True)
+            try:
+                submission = reddit.submission(id=post["post_id"])
+                n = fetch_and_store_comments(submission, post["post_id"], conn)
+                comments_fetched += n
+            except Exception as exc:
+                print(f"[warn] comments failed for {post['post_id']}: {exc}", flush=True)
+
+        finish_run(
+            conn,
+            run_id,
+            status="ok",
+            posts_found=posts_found,
+            comments_fetched=comments_fetched,
+            inserted_or_updated=changed,
+            message=f"db={db_path}",
+        )
+        print(
+            f"[done] posts={posts_found} comments={comments_fetched} inserted={changed} db={db_path}",
+            flush=True,
+        )
+        return 0
+
+    except Exception as exc:
+        finish_run(
+            conn,
+            run_id,
+            status="error",
+            posts_found=posts_found,
+            comments_fetched=comments_fetched,
+            inserted_or_updated=changed,
+            message=str(exc),
+        )
+        import sys
+        print(f"[error] {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    finally:
+        conn.close()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Crawl r/qullamaggie posts and comments into SQLite."
+    )
+    parser.add_argument("--min-score", type=int, default=DEFAULT_MIN_SCORE,
+                        help=f"Minimum upvotes (default: {DEFAULT_MIN_SCORE})")
+    parser.add_argument("--db", default="reddit_posts.db",
+                        help="SQLite output path (default: reddit_posts.db)")
+    parser.add_argument("--skip-comments", action="store_true",
+                        help="Fetch posts only, skip comments")
+    parser.add_argument("--force", action="store_true",
+                        help="Re-fetch comments even if already stored")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    import sys
+    raise SystemExit(run(parse_args()))
