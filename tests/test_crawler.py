@@ -110,3 +110,41 @@ def test_search_subreddit_empty():
         results = search_subreddit(reddit, min_score=50)
 
     assert results == []
+
+
+def make_comment(id, body, score, parent_id="t3_abc123", depth=0, replies=None):
+    c = MagicMock()
+    c.id = id
+    c.body = body
+    c.score = score
+    c.parent_id = parent_id
+    c.author = MagicMock()
+    c.author.__str__ = lambda self: "user1"
+    c.created_utc = 1705316400.0
+    c.replies = replies if replies is not None else []
+    return c
+
+
+def test_walk_comments_top_level():
+    c1 = make_comment("c1", "Great post!", 10, depth=0)
+    c2 = make_comment("c2", "Agreed", 5, depth=0)
+    result = walk_comments([c1, c2], "abc123")
+    assert len(result) == 2
+    assert result[0]["comment_id"] == "c1"
+    assert result[0]["depth"] == 0
+    assert result[0]["post_id"] == "abc123"
+
+
+def test_walk_comments_nested():
+    reply = make_comment("c2", "Reply here", 3, parent_id="t1_c1", depth=1)
+    c1 = make_comment("c1", "Top level", 10, replies=[reply])
+    result = walk_comments([c1], "abc123")
+    assert len(result) == 2
+    depths = {r["comment_id"]: r["depth"] for r in result}
+    assert depths["c1"] == 0
+    assert depths["c2"] == 1
+
+
+def test_walk_comments_empty():
+    result = walk_comments([], "abc123")
+    assert result == []

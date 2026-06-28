@@ -237,6 +237,44 @@ def search_subreddit(reddit: praw.Reddit, min_score: int) -> list[dict[str, Any]
     return list(seen.values())
 
 
-def walk_comments(submission: Any) -> list[dict[str, Any]]:
-    """Placeholder — full implementation in Task 4."""
-    return []
+def walk_comments(comment_forest: Any, post_id: str) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+
+    def recurse(comments: Any, depth: int) -> None:
+        for comment in comments:
+            if not hasattr(comment, "id"):
+                continue
+            author = str(comment.author) if comment.author else "[deleted]"
+            created_at = datetime.fromtimestamp(
+                comment.created_utc, tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            results.append(
+                {
+                    "comment_id": comment.id,
+                    "post_id": post_id,
+                    "parent_id": comment.parent_id,
+                    "author": author,
+                    "body": comment.body,
+                    "score": comment.score,
+                    "depth": depth,
+                    "created_at": created_at,
+                    "fetched_at": now_iso(),
+                }
+            )
+            recurse(comment.replies, depth + 1)
+
+    recurse(comment_forest, 0)
+    return results
+
+
+def fetch_and_store_comments(
+    submission: Any, post_id: str, conn: sqlite3.Connection
+) -> int:
+    submission.comments.replace_more(limit=None)
+    comments = walk_comments(submission.comments, post_id)
+    count = 0
+    for c in comments:
+        upsert_comment(conn, c)
+        count += 1
+    conn.commit()
+    return count
