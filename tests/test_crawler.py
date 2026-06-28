@@ -1,48 +1,62 @@
 import json
-from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from crawler import submission_to_dict, search_subreddit, walk_comments
+from crawler import post_from_json, search_subreddit, walk_comments
 
 
-def make_submission(
+def make_post_data(
     id="abc123",
     title="Episodic pivot trade review",
     selftext="Great EP setup today",
     url="https://reddit.com/r/qullamaggie/comments/abc123/",
     permalink="/r/qullamaggie/comments/abc123/",
     score=120,
-    author_name="trader_joe",
+    author="trader_joe",
     flair="Setup",
     num_comments=5,
-    created_utc=1705312800.0,  # 2024-01-15 10:00 UTC
+    created_utc=1705312800.0,
 ):
-    sub = MagicMock()
-    sub.id = id
-    sub.title = title
-    sub.selftext = selftext
-    sub.url = url
-    sub.permalink = permalink
-    sub.score = score
-    sub.author = MagicMock()
-    sub.author.__str__ = lambda self: author_name
-    sub.link_flair_text = flair
-    sub.num_comments = num_comments
-    sub.created_utc = created_utc
-    sub.comments = MagicMock()
-    sub.comments.list.return_value = []
-    return sub
+    return {
+        "id": id,
+        "title": title,
+        "selftext": selftext,
+        "url": url,
+        "permalink": permalink,
+        "score": score,
+        "author": author,
+        "link_flair_text": flair,
+        "num_comments": num_comments,
+        "created_utc": created_utc,
+    }
 
 
-def test_submission_to_dict_fields():
-    sub = make_submission()
-    result = submission_to_dict(sub, ["episodic pivot", "EP"])
+def make_comment_child(id, body, score, parent_id="t3_abc123", created_utc=1705316400.0, replies=None):
+    data = {
+        "id": id,
+        "body": body,
+        "score": score,
+        "parent_id": parent_id,
+        "author": "user1",
+        "created_utc": created_utc,
+        "replies": replies if replies is not None else "",
+    }
+    return {"kind": "t1", "data": data}
+
+
+def make_more_child():
+    return {"kind": "more", "data": {"children": []}}
+
+
+# --- post_from_json tests ---
+
+def test_post_from_json_fields():
+    data = make_post_data()
+    result = post_from_json(data, ["episodic pivot", "EP"])
     assert result["post_id"] == "abc123"
     assert result["title"] == "Episodic pivot trade review"
     assert result["score"] == 120
@@ -53,30 +67,39 @@ def test_submission_to_dict_fields():
     assert "EP" in json.loads(result["matched_keywords"])
 
 
-def test_submission_to_dict_deleted_author():
-    sub = make_submission()
-    sub.author = None
-    result = submission_to_dict(sub, [])
+def test_post_from_json_deleted_author():
+    data = make_post_data()
+    data["author"] = None
+    result = post_from_json(data, [])
     assert result["author"] == "[deleted]"
 
 
-def test_submission_to_dict_created_at_iso():
-    sub = make_submission(created_utc=0.0)
-    result = submission_to_dict(sub, [])
+def test_post_from_json_created_at_iso():
+    data = make_post_data(created_utc=0.0)
+    result = post_from_json(data, [])
     assert result["created_at"] == "1970-01-01T00:00:00Z"
 
 
+# --- search_subreddit tests ---
+
+def _make_search_response(posts, after=None):
+    return {
+        "data": {
+            "children": [{"kind": "t3", "data": p} for p in posts],
+            "after": after,
+        }
+    }
+
+
 def test_search_subreddit_filters_by_score():
-    reddit = MagicMock()
-    subreddit = MagicMock()
-    reddit.subreddit.return_value = subreddit
+    session = MagicMock()
+    low = make_post_data(id="low", score=30)
+    high = make_post_data(id="high", score=100)
+    session.get.return_value.json.return_value = _make_search_response([low, high])
+    session.get.return_value.raise_for_status = MagicMock()
 
-    low_score = make_submission(id="low", score=30)
-    high_score = make_submission(id="high", score=100)
-    subreddit.search.return_value = [low_score, high_score]
-
-    with patch("crawler.KEYWORDS", ["episodic pivot"]):
-        results = search_subreddit(reddit, min_score=50)
+    with patch("crawler.KEYWORDS", ["episodic pivot"]), patch("crawler.time.sleep"):
+        results = search_subreddit(session, min_score=50)
 
     post_ids = [r["post_id"] for r in results]
     assert "high" in post_ids
@@ -84,15 +107,13 @@ def test_search_subreddit_filters_by_score():
 
 
 def test_search_subreddit_deduplicates():
-    reddit = MagicMock()
-    subreddit = MagicMock()
-    reddit.subreddit.return_value = subreddit
+    session = MagicMock()
+    sub = make_post_data(id="dup123", score=80)
+    session.get.return_value.json.return_value = _make_search_response([sub])
+    session.get.return_value.raise_for_status = MagicMock()
 
-    sub = make_submission(id="dup123", score=80)
-    subreddit.search.return_value = [sub]
-
-    with patch("crawler.KEYWORDS", ["episodic pivot", "EP"]):
-        results = search_subreddit(reddit, min_score=50)
+    with patch("crawler.KEYWORDS", ["episodic pivot", "EP"]), patch("crawler.time.sleep"):
+        results = search_subreddit(session, min_score=50)
 
     assert len(results) == 1
     keywords = json.loads(results[0]["matched_keywords"])
@@ -101,33 +122,21 @@ def test_search_subreddit_deduplicates():
 
 
 def test_search_subreddit_empty():
-    reddit = MagicMock()
-    subreddit = MagicMock()
-    reddit.subreddit.return_value = subreddit
-    subreddit.search.return_value = []
+    session = MagicMock()
+    session.get.return_value.json.return_value = _make_search_response([])
+    session.get.return_value.raise_for_status = MagicMock()
 
-    with patch("crawler.KEYWORDS", ["episodic pivot"]):
-        results = search_subreddit(reddit, min_score=50)
+    with patch("crawler.KEYWORDS", ["episodic pivot"]), patch("crawler.time.sleep"):
+        results = search_subreddit(session, min_score=50)
 
     assert results == []
 
 
-def make_comment(id, body, score, parent_id="t3_abc123", depth=0, replies=None):
-    c = MagicMock()
-    c.id = id
-    c.body = body
-    c.score = score
-    c.parent_id = parent_id
-    c.author = MagicMock()
-    c.author.__str__ = lambda self: "user1"
-    c.created_utc = 1705316400.0
-    c.replies = replies if replies is not None else []
-    return c
-
+# --- walk_comments tests ---
 
 def test_walk_comments_top_level():
-    c1 = make_comment("c1", "Great post!", 10, depth=0)
-    c2 = make_comment("c2", "Agreed", 5, depth=0)
+    c1 = make_comment_child("c1", "Great post!", 10)
+    c2 = make_comment_child("c2", "Agreed", 5)
     result = walk_comments([c1, c2], "abc123")
     assert len(result) == 2
     assert result[0]["comment_id"] == "c1"
@@ -136,8 +145,9 @@ def test_walk_comments_top_level():
 
 
 def test_walk_comments_nested():
-    reply = make_comment("c2", "Reply here", 3, parent_id="t1_c1", depth=1)
-    c1 = make_comment("c1", "Top level", 10, replies=[reply])
+    reply_child = make_comment_child("c2", "Reply here", 3, parent_id="t1_c1")
+    replies = {"kind": "Listing", "data": {"children": [reply_child]}}
+    c1 = make_comment_child("c1", "Top level", 10, replies=replies)
     result = walk_comments([c1], "abc123")
     assert len(result) == 2
     depths = {r["comment_id"]: r["depth"] for r in result}
@@ -148,3 +158,11 @@ def test_walk_comments_nested():
 def test_walk_comments_empty():
     result = walk_comments([], "abc123")
     assert result == []
+
+
+def test_walk_comments_skips_more():
+    more = make_more_child()
+    c1 = make_comment_child("c1", "Real comment", 5)
+    result = walk_comments([more, c1], "abc123")
+    assert len(result) == 1
+    assert result[0]["comment_id"] == "c1"

@@ -2,15 +2,18 @@ import argparse
 import json
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import praw
+import requests
 
 
 SUBREDDIT_NAME = "qullamaggie"
 DEFAULT_MIN_SCORE = 50
+REDDIT_BASE = "https://www.reddit.com"
+REQUEST_DELAY = 1.5  # seconds between requests to stay within rate limits
 
 KEYWORDS = [
     # Strategy / Setup
@@ -192,95 +195,126 @@ def finish_run(
     conn.commit()
 
 
-def build_reddit_client() -> praw.Reddit:
-    return praw.Reddit(site_name="DEFAULT")
+def make_session() -> requests.Session:
+    session = requests.Session()
+    session.headers["User-Agent"] = "python:qullamaggie-crawler:1.0 (personal use)"
+    return session
 
 
-def submission_to_dict(submission: Any, matched_keywords: list[str]) -> dict[str, Any]:
-    author = str(submission.author) if submission.author else "[deleted]"
-    created_at = datetime.fromtimestamp(submission.created_utc, tz=timezone.utc).strftime(
+def _get_json(session: requests.Session, url: str, params: dict[str, str]) -> Any:
+    resp = session.get(url, params=params, timeout=30)
+    resp.raise_for_status()
+    time.sleep(REQUEST_DELAY)
+    return resp.json()
+
+
+def post_from_json(data: dict[str, Any], matched_keywords: list[str]) -> dict[str, Any]:
+    author = data.get("author") or "[deleted]"
+    created_at = datetime.fromtimestamp(data["created_utc"], tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
     return {
-        "post_id": submission.id,
-        "title": submission.title,
-        "selftext": submission.selftext,
-        "url": submission.url,
-        "permalink": submission.permalink,
-        "score": submission.score,
+        "post_id": data["id"],
+        "title": data.get("title", ""),
+        "selftext": data.get("selftext", ""),
+        "url": data.get("url", ""),
+        "permalink": data.get("permalink", ""),
+        "score": data.get("score", 0),
         "author": author,
-        "flair": submission.link_flair_text or "",
-        "comment_count": submission.num_comments,
+        "flair": data.get("link_flair_text") or "",
+        "comment_count": data.get("num_comments", 0),
         "created_at": created_at,
         "matched_keywords": json.dumps(matched_keywords, ensure_ascii=False),
         "fetched_at": now_iso(),
     }
 
 
-def search_subreddit(reddit: praw.Reddit, min_score: int) -> list[dict[str, Any]]:
-    subreddit = reddit.subreddit(SUBREDDIT_NAME)
+def search_subreddit(session: requests.Session, min_score: int) -> list[dict[str, Any]]:
     seen: dict[str, dict[str, Any]] = {}
+    url = f"{REDDIT_BASE}/r/{SUBREDDIT_NAME}/search.json"
 
     for keyword in KEYWORDS:
-        for submission in subreddit.search(
-            keyword, sort="relevance", time_filter="all", limit=1000
-        ):
-            if submission.score < min_score:
-                continue
-            if submission.id in seen:
-                existing_kw = json.loads(seen[submission.id]["matched_keywords"])
-                if keyword not in existing_kw:
-                    existing_kw.append(keyword)
-                    seen[submission.id]["matched_keywords"] = json.dumps(
-                        existing_kw, ensure_ascii=False
-                    )
-            else:
-                seen[submission.id] = submission_to_dict(submission, [keyword])
+        after = ""
+        while True:
+            params: dict[str, str] = {
+                "q": keyword,
+                "restrict_sr": "1",
+                "sort": "relevance",
+                "t": "all",
+                "limit": "100",
+            }
+            if after:
+                params["after"] = after
+
+            data = _get_json(session, url, params)
+            children = data.get("data", {}).get("children", [])
+
+            if not children:
+                break
+
+            for child in children:
+                post_data = child.get("data", {})
+                if post_data.get("score", 0) < min_score:
+                    continue
+                post_id = post_data["id"]
+                if post_id in seen:
+                    existing_kw = json.loads(seen[post_id]["matched_keywords"])
+                    if keyword not in existing_kw:
+                        existing_kw.append(keyword)
+                        seen[post_id]["matched_keywords"] = json.dumps(
+                            existing_kw, ensure_ascii=False
+                        )
+                else:
+                    seen[post_id] = post_from_json(post_data, [keyword])
+
+            after = data.get("data", {}).get("after") or ""
+            if not after:
+                break
 
     return list(seen.values())
 
 
-def walk_comments(comment_forest: Any, post_id: str) -> list[dict[str, Any]]:
+def walk_comments(children: list[dict], post_id: str, depth: int = 0) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-
-    def recurse(comments: Any, depth: int) -> None:
-        for comment in comments:
-            if not hasattr(comment, "id"):
-                continue
-            author = str(comment.author) if comment.author else "[deleted]"
-            created_at = datetime.fromtimestamp(
-                comment.created_utc, tz=timezone.utc
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            results.append(
-                {
-                    "comment_id": comment.id,
-                    "post_id": post_id,
-                    "parent_id": comment.parent_id,
-                    "author": author,
-                    "body": comment.body,
-                    "score": comment.score,
-                    "depth": depth,
-                    "created_at": created_at,
-                    "fetched_at": now_iso(),
-                }
-            )
-            recurse(comment.replies, depth + 1)
-
-    recurse(comment_forest, 0)
+    for child in children:
+        if child.get("kind") != "t1":
+            continue
+        data = child["data"]
+        author = data.get("author") or "[deleted]"
+        created_at = datetime.fromtimestamp(data["created_utc"], tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        results.append({
+            "comment_id": data["id"],
+            "post_id": post_id,
+            "parent_id": data.get("parent_id", ""),
+            "author": author,
+            "body": data.get("body", ""),
+            "score": data.get("score", 0),
+            "depth": depth,
+            "created_at": created_at,
+            "fetched_at": now_iso(),
+        })
+        replies = data.get("replies")
+        if isinstance(replies, dict):
+            nested = replies.get("data", {}).get("children", [])
+            results.extend(walk_comments(nested, post_id, depth + 1))
     return results
 
 
 def fetch_and_store_comments(
-    submission: Any, post_id: str, conn: sqlite3.Connection
+    session: requests.Session, post_id: str, conn: sqlite3.Connection
 ) -> int:
-    submission.comments.replace_more(limit=None)
-    comments = walk_comments(submission.comments, post_id)
-    count = 0
+    url = f"{REDDIT_BASE}/r/{SUBREDDIT_NAME}/comments/{post_id}.json"
+    response = _get_json(session, url, {"limit": "500", "depth": "10"})
+    if not isinstance(response, list) or len(response) < 2:
+        return 0
+    children = response[1].get("data", {}).get("children", [])
+    comments = walk_comments(children, post_id)
     for c in comments:
         upsert_comment(conn, c)
-        count += 1
     conn.commit()
-    return count
+    return len(comments)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -292,9 +326,9 @@ def run(args: argparse.Namespace) -> int:
     changed = 0
 
     try:
-        reddit = build_reddit_client()
+        session = make_session()
         print(f"[search] subreddit=r/{SUBREDDIT_NAME} min_score={args.min_score}", flush=True)
-        posts = search_subreddit(reddit, min_score=args.min_score)
+        posts = search_subreddit(session, min_score=args.min_score)
         posts_found = len(posts)
         print(f"[found] {posts_found} qualifying posts", flush=True)
 
@@ -316,8 +350,7 @@ def run(args: argparse.Namespace) -> int:
 
             print(f"[comments] {index}/{posts_found} {post['post_id']}", flush=True)
             try:
-                submission = reddit.submission(id=post["post_id"])
-                n = fetch_and_store_comments(submission, post["post_id"], conn)
+                n = fetch_and_store_comments(session, post["post_id"], conn)
                 comments_fetched += n
             except Exception as exc:
                 print(f"[warn] comments failed for {post['post_id']}: {exc}", flush=True)
