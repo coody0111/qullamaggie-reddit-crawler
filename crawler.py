@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import praw
+
 
 SUBREDDIT_NAME = "qullamaggie"
 DEFAULT_MIN_SCORE = 50
@@ -185,3 +187,56 @@ def finish_run(
         (now_iso(), status, posts_found, comments_fetched, inserted_or_updated, message, run_id),
     )
     conn.commit()
+
+
+def build_reddit_client() -> praw.Reddit:
+    return praw.Reddit(site_name="DEFAULT")
+
+
+def submission_to_dict(submission: Any, matched_keywords: list[str]) -> dict[str, Any]:
+    author = str(submission.author) if submission.author else "[deleted]"
+    created_at = datetime.fromtimestamp(submission.created_utc, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    return {
+        "post_id": submission.id,
+        "title": submission.title,
+        "selftext": submission.selftext,
+        "url": submission.url,
+        "permalink": submission.permalink,
+        "score": submission.score,
+        "author": author,
+        "flair": submission.link_flair_text or "",
+        "comment_count": submission.num_comments,
+        "created_at": created_at,
+        "matched_keywords": json.dumps(matched_keywords, ensure_ascii=False),
+        "fetched_at": now_iso(),
+    }
+
+
+def search_subreddit(reddit: praw.Reddit, min_score: int) -> list[dict[str, Any]]:
+    subreddit = reddit.subreddit(SUBREDDIT_NAME)
+    seen: dict[str, dict[str, Any]] = {}
+
+    for keyword in KEYWORDS:
+        for submission in subreddit.search(
+            keyword, sort="relevance", time_filter="all", limit=1000
+        ):
+            if submission.score < min_score:
+                continue
+            if submission.id in seen:
+                existing_kw = json.loads(seen[submission.id]["matched_keywords"])
+                if keyword not in existing_kw:
+                    existing_kw.append(keyword)
+                    seen[submission.id]["matched_keywords"] = json.dumps(
+                        existing_kw, ensure_ascii=False
+                    )
+            else:
+                seen[submission.id] = submission_to_dict(submission, [keyword])
+
+    return list(seen.values())
+
+
+def walk_comments(submission: Any) -> list[dict[str, Any]]:
+    """Placeholder — full implementation in Task 4."""
+    return []
