@@ -34,7 +34,7 @@ KEYWORDS = [
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def init_db(db_path: Path) -> sqlite3.Connection:
@@ -70,6 +70,8 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             created_at  TEXT,
             fetched_at  TEXT NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS idx_comments_post_id ON comments(post_id);
 
         CREATE TABLE IF NOT EXISTS crawl_runs (
             id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -297,8 +299,8 @@ def run(args: argparse.Namespace) -> int:
         print(f"[found] {posts_found} qualifying posts", flush=True)
 
         for index, post in enumerate(posts, start=1):
-            if upsert_post(conn, post):
-                changed += 1
+            upsert_post(conn, post)
+            changed += 1
             conn.commit()
 
             if args.skip_comments:
