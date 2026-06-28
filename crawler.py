@@ -345,7 +345,6 @@ def run(args: argparse.Namespace) -> int:
             inserted_or_updated=changed,
             message=str(exc),
         )
-        import sys
         print(f"[error] {exc}", file=sys.stderr, flush=True)
         return 1
 
@@ -369,5 +368,4 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    import sys
     raise SystemExit(run(parse_args()))
