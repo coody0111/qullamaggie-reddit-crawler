@@ -83,12 +83,8 @@ def test_post_from_json_created_at_iso():
 # --- search_subreddit tests ---
 
 def _make_search_response(posts, after=None):
-    return {
-        "data": {
-            "children": [{"kind": "t3", "data": p} for p in posts],
-            "after": after,
-        }
-    }
+    # Arctic Shift format: {"data": [post, ...]} (flat list, no wrapping)
+    return {"data": posts if posts else []}
 
 
 def test_search_subreddit_filters_by_score():

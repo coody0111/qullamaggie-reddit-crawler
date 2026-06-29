@@ -12,8 +12,8 @@ import requests
 
 SUBREDDIT_NAME = "qullamaggie"
 DEFAULT_MIN_SCORE = 50
-REDDIT_BASE = "https://www.reddit.com"
-REQUEST_DELAY = 1.5  # seconds between requests to stay within rate limits
+ARCTIC_BASE = "https://arctic-shift.photon-reddit.com/api"
+REQUEST_DELAY = 0.5  # seconds between API calls
 
 KEYWORDS = [
     # Strategy / Setup
@@ -39,6 +39,14 @@ KEYWORDS = [
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+
+def make_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": "reddit-crawler/2.0 (arctic-shift)"})
+    return session
+
+
+# ── DB layer ──────────────────────────────────────────────────────────────────
 
 def init_db(db_path: Path) -> sqlite3.Connection:
     if str(db_path) != ":memory:":
@@ -195,17 +203,20 @@ def finish_run(
     conn.commit()
 
 
-def make_session() -> requests.Session:
-    session = requests.Session()
-    session.headers["User-Agent"] = "python:qullamaggie-crawler:1.0 (personal use)"
-    return session
+# ── Arctic Shift layer ────────────────────────────────────────────────────────
 
-
-def _get_json(session: requests.Session, url: str, params: dict[str, str]) -> Any:
-    resp = session.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    time.sleep(REQUEST_DELAY)
-    return resp.json()
+def _api_get(session: requests.Session, url: str, params: dict[str, str], retries: int = 2) -> Any:
+    for attempt in range(retries + 1):
+        try:
+            response = session.get(url, params=params, timeout=60)
+            response.raise_for_status()
+            time.sleep(REQUEST_DELAY)
+            return response.json()
+        except requests.Timeout:
+            if attempt < retries:
+                time.sleep(5)
+                continue
+            raise
 
 
 def post_from_json(data: dict[str, Any], matched_keywords: list[str]) -> dict[str, Any]:
@@ -231,50 +242,52 @@ def post_from_json(data: dict[str, Any], matched_keywords: list[str]) -> dict[st
 
 def search_subreddit(session: requests.Session, min_score: int) -> list[dict[str, Any]]:
     seen: dict[str, dict[str, Any]] = {}
-    url = f"{REDDIT_BASE}/r/{SUBREDDIT_NAME}/search.json"
+    url = f"{ARCTIC_BASE}/posts/search"
 
     for keyword in KEYWORDS:
-        after = ""
-        while True:
-            params: dict[str, str] = {
-                "q": keyword,
-                "restrict_sr": "1",
-                "sort": "relevance",
-                "t": "all",
-                "limit": "100",
-            }
-            if after:
-                params["after"] = after
+        before = ""
+        print(f"[keyword] 搜尋: {keyword}", flush=True)
+        try:
+            while True:
+                params: dict[str, str] = {
+                    "subreddit": SUBREDDIT_NAME,
+                    "query": keyword,
+                    "limit": "100",
+                }
+                if before:
+                    params["before"] = before
 
-            data = _get_json(session, url, params)
-            children = data.get("data", {}).get("children", [])
+                data = _api_get(session, url, params)
+                posts = data.get("data") or []
 
-            if not children:
-                break
+                if not posts:
+                    break
 
-            for child in children:
-                post_data = child.get("data", {})
-                if post_data.get("score", 0) < min_score:
-                    continue
-                post_id = post_data["id"]
-                if post_id in seen:
-                    existing_kw = json.loads(seen[post_id]["matched_keywords"])
-                    if keyword not in existing_kw:
-                        existing_kw.append(keyword)
-                        seen[post_id]["matched_keywords"] = json.dumps(
-                            existing_kw, ensure_ascii=False
-                        )
-                else:
-                    seen[post_id] = post_from_json(post_data, [keyword])
+                for post_data in posts:
+                    if post_data.get("score", 0) < min_score:
+                        continue
+                    post_id = post_data["id"]
+                    if post_id in seen:
+                        existing_kw = json.loads(seen[post_id]["matched_keywords"])
+                        if keyword not in existing_kw:
+                            existing_kw.append(keyword)
+                            seen[post_id]["matched_keywords"] = json.dumps(
+                                existing_kw, ensure_ascii=False
+                            )
+                    else:
+                        seen[post_id] = post_from_json(post_data, [keyword])
 
-            after = data.get("data", {}).get("after") or ""
-            if not after:
-                break
+                if len(posts) < 100:
+                    break
+                before = str(posts[-1]["created_utc"])
+        except Exception as exc:
+            print(f"[warn] 關鍵字 '{keyword}' 爬取失敗: {exc}", flush=True)
 
     return list(seen.values())
 
 
 def walk_comments(children: list[dict], post_id: str, depth: int = 0) -> list[dict[str, Any]]:
+    """Walk Reddit native nested comment tree (kept for test compatibility)."""
     results: list[dict[str, Any]] = []
     for child in children:
         if child.get("kind") != "t1":
@@ -302,20 +315,64 @@ def walk_comments(children: list[dict], post_id: str, depth: int = 0) -> list[di
     return results
 
 
+def _flat_comments_to_rows(flat: list[dict], post_id: str) -> list[dict[str, Any]]:
+    """Convert Arctic Shift flat comment list to DB rows, computing depth from parent chain."""
+    depth_map: dict[str, int] = {}
+    rows: list[dict[str, Any]] = []
+    for c in flat:
+        cid = c.get("id", "")
+        parent_id = c.get("parent_id", "")
+        if parent_id.startswith("t3_"):
+            depth = 0
+        else:
+            parent_cid = parent_id[3:] if parent_id.startswith("t1_") else ""
+            depth = depth_map.get(parent_cid, 0) + 1
+        depth_map[cid] = depth
+
+        author = c.get("author") or "[deleted]"
+        created_at = datetime.fromtimestamp(c["created_utc"], tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        rows.append({
+            "comment_id": cid,
+            "post_id": post_id,
+            "parent_id": parent_id,
+            "author": author,
+            "body": c.get("body", ""),
+            "score": c.get("score", 0),
+            "depth": depth,
+            "created_at": created_at,
+            "fetched_at": now_iso(),
+        })
+    return rows
+
+
 def fetch_and_store_comments(
     session: requests.Session, post_id: str, conn: sqlite3.Connection
 ) -> int:
-    url = f"{REDDIT_BASE}/r/{SUBREDDIT_NAME}/comments/{post_id}.json"
-    response = _get_json(session, url, {"limit": "500", "depth": "10"})
-    if not isinstance(response, list) or len(response) < 2:
-        return 0
-    children = response[1].get("data", {}).get("children", [])
-    comments = walk_comments(children, post_id)
-    for c in comments:
-        upsert_comment(conn, c)
-    conn.commit()
-    return len(comments)
+    url = f"{ARCTIC_BASE}/comments/search"
+    before = ""
+    total = 0
+    while True:
+        params: dict[str, str] = {"link_id": post_id, "limit": "100"}
+        if before:
+            params["before"] = before
+        data = _api_get(session, url, params)
+        flat = data.get("data") or []
+        if not flat:
+            break
+        rows = _flat_comments_to_rows(flat, post_id)
+        for row in rows:
+            upsert_comment(conn, row)
+        total += len(rows)
+        conn.commit()
+        if len(flat) < 100:
+            break
+        before = str(flat[-1]["created_utc"])
+    return total
 
+
+# ── Main ──────────────────────────────────────────────────────────────────────
 
 def run(args: argparse.Namespace) -> int:
     db_path = Path(args.db).resolve()
@@ -327,10 +384,11 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         session = make_session()
+
         print(f"[search] subreddit=r/{SUBREDDIT_NAME} min_score={args.min_score}", flush=True)
         posts = search_subreddit(session, min_score=args.min_score)
         posts_found = len(posts)
-        print(f"[found] {posts_found} qualifying posts", flush=True)
+        print(f"[found] {posts_found} 篇符合條件的貼文", flush=True)
 
         for index, post in enumerate(posts, start=1):
             upsert_post(conn, post)
@@ -338,14 +396,14 @@ def run(args: argparse.Namespace) -> int:
             conn.commit()
 
             if args.skip_comments:
-                print(f"[post] {index}/{posts_found} {post['post_id']} (comments skipped)", flush=True)
+                print(f"[post] {index}/{posts_found} {post['post_id']} (跳過留言)", flush=True)
                 continue
 
             already_has_comments = conn.execute(
                 "SELECT COUNT(*) FROM comments WHERE post_id = ?", (post["post_id"],)
             ).fetchone()[0]
             if already_has_comments and not args.force:
-                print(f"[skip] {index}/{posts_found} {post['post_id']} already has comments", flush=True)
+                print(f"[skip] {index}/{posts_found} {post['post_id']} 已有留言", flush=True)
                 continue
 
             print(f"[comments] {index}/{posts_found} {post['post_id']}", flush=True)
@@ -353,7 +411,7 @@ def run(args: argparse.Namespace) -> int:
                 n = fetch_and_store_comments(session, post["post_id"], conn)
                 comments_fetched += n
             except Exception as exc:
-                print(f"[warn] comments failed for {post['post_id']}: {exc}", flush=True)
+                print(f"[warn] 留言爬取失敗 {post['post_id']}: {exc}", flush=True)
 
         finish_run(
             conn,
@@ -389,16 +447,16 @@ def run(args: argparse.Namespace) -> int:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Crawl r/qullamaggie posts and comments into SQLite."
+        description="Crawl r/qullamaggie posts and comments into SQLite via Arctic Shift."
     )
     parser.add_argument("--min-score", type=int, default=DEFAULT_MIN_SCORE,
-                        help=f"Minimum upvotes (default: {DEFAULT_MIN_SCORE})")
+                        help=f"最低 upvotes (default: {DEFAULT_MIN_SCORE})")
     parser.add_argument("--db", default="reddit_posts.db",
-                        help="SQLite output path (default: reddit_posts.db)")
+                        help="SQLite 輸出路徑 (default: reddit_posts.db)")
     parser.add_argument("--skip-comments", action="store_true",
-                        help="Fetch posts only, skip comments")
+                        help="只爬貼文，跳過留言")
     parser.add_argument("--force", action="store_true",
-                        help="Re-fetch comments even if already stored")
+                        help="強制重新爬留言")
     return parser.parse_args()
 
 

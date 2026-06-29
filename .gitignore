@@ -1,5 +1,9 @@
 praw.ini
+creds.ini
 *.db
+*.db-shm
+*.db-wal
 __pycache__/
 .pytest_cache/
 *.pyc
+.DS_Store
